@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { lookupNpi } from "@/lib/npi";
 
 /**
  * Receives leads from the home estimate wizard and the contact form.
@@ -12,6 +13,12 @@ const TO = process.env.LEAD_TO_EMAIL || "haroonsher04@gmail.com";
 const FROM = process.env.LEAD_FROM_EMAIL || "AlphaNets Website <onboarding@resend.dev>";
 
 const LABELS: Record<string, string> = {
+  roleLabel: "I am a",
+  npi: "NPI",
+  npiName: "NPI registered name",
+  npiSpecialty: "Specialty (NPPES)",
+  npiLocation: "Location (NPPES)",
+  npiStatus: "NPI check",
   name: "Full name",
   email: "Email",
   phone: "Phone",
@@ -92,6 +99,28 @@ export async function POST(req: Request) {
     return NextResponse.json({ ok: false, error: "Invalid JSON" }, { status: 400 });
   }
   const lead: Record<string, unknown> = { ...(body as Record<string, unknown>), receivedAt: new Date().toISOString() };
+
+  // Providers and facilities must send a valid, active NPI of the right type; re-check it with NPPES on the server.
+  const needType = lead.role === "provider" ? "individual" : lead.role === "facility" ? "organization" : null;
+  if (lead.source === "contact-form" && needType) {
+    const npi = String(lead.npi ?? "").replace(/\D/g, "");
+    try {
+      const rec = await lookupNpi(npi);
+      if (!rec || rec.type !== needType) {
+        return NextResponse.json({ ok: false, error: "NPI could not be verified" }, { status: 400 });
+      }
+      lead.npi = rec.number;
+      lead.npiName = [rec.name, rec.credential].filter(Boolean).join(", ");
+      lead.npiSpecialty = rec.specialty;
+      lead.npiLocation = [rec.city, rec.state].filter(Boolean).join(", ");
+      lead.npiStatus = "Verified with CMS NPPES";
+    } catch (err) {
+      // Registry down: the browser already verified it, so keep the lead and flag it for a manual check.
+      console.error("[lead] NPI re-check failed", err);
+      lead.npi = npi;
+      lead.npiStatus = "Verified in the browser; server re-check unavailable, please confirm manually";
+    }
+  }
 
   const results = await Promise.allSettled([
     lead.source === "contact-form" ? sendEmail(lead) : Promise.resolve("skipped" as const),

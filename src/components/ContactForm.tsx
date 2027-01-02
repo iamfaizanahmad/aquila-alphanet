@@ -21,6 +21,25 @@ const OPTIONS = [
   "UI/UX & branding",
 ];
 
+/** Who is contacting us. Providers and facilities must verify an NPI before the rest of the form opens. */
+const ROLES = [
+  { id: "provider", label: "Individual provider", hint: "Physician, NP, PA, therapist or other clinician", npi: "individual" },
+  { id: "facility", label: "Hospital, clinic or group practice", hint: "Organization with its own NPI", npi: "organization" },
+  { id: "billing", label: "Billing company", hint: "Medical billing or RCM company" },
+  { id: "other", label: "Other business", hint: "Software, web, app or other project" },
+] as const;
+type RoleId = (typeof ROLES)[number]["id"];
+
+type NpiRecord = {
+  number: string;
+  type: "individual" | "organization";
+  name: string;
+  credential?: string;
+  specialty?: string;
+  city?: string;
+  state?: string;
+};
+
 const FIELDS = [
   ["name", "Full name", "text", "name"],
   ["email", "Email", "email", "email"],
@@ -36,13 +55,70 @@ export function ContactForm() {
   const [sent, setSent] = useState(false);
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
+  const [role, setRole] = useState<RoleId | null>(null);
+  const [npi, setNpi] = useState("");
+  const [npiBusy, setNpiBusy] = useState(false);
+  const [npiRec, setNpiRec] = useState<NpiRecord | null>(null);
+  const [npiErr, setNpiErr] = useState("");
+
+  const roleDef = ROLES.find((r) => r.id === role);
+  const needsNpi = !!roleDef && "npi" in roleDef;
+  const npiOk = !needsNpi || (!!npiRec && npiRec.type === (roleDef as { npi: string }).npi);
+  const formOpen = !!role && npiOk;
+
+  const chooseRole = (id: RoleId) => {
+    setRole(id);
+    setNpiRec(null);
+    setNpiErr("");
+  };
+
+  const verifyNpi = async (value: string) => {
+    const n = value.replace(/\D/g, "");
+    if (n.length !== 10 || !roleDef || !("npi" in roleDef)) return;
+    setNpiBusy(true);
+    setNpiErr("");
+    setNpiRec(null);
+    try {
+      const res = await fetch(`/api/npi?number=${n}`);
+      const data = (await res.json()) as { ok: boolean; record?: NpiRecord; error?: string };
+      if (!data.ok || !data.record) {
+        setNpiErr(data.error || "We couldn't verify that NPI.");
+        return;
+      }
+      const rec = data.record;
+      if (rec.type !== roleDef.npi) {
+        setNpiErr(
+          rec.type === "organization"
+            ? `This NPI belongs to an organization (${rec.name}). Please choose "Hospital, clinic or group practice", or enter your individual NPI.`
+            : `This NPI belongs to an individual provider (${rec.name}). Please choose "Individual provider", or enter your organization's NPI.`
+        );
+        return;
+      }
+      setNpiRec(rec);
+      setF((s) => ({
+        ...s,
+        name: rec.type === "individual" && !s.name ? rec.name : s.name,
+        company: rec.type === "organization" && !s.company ? rec.name : s.company,
+      }));
+    } catch {
+      setNpiErr("We couldn't reach the NPI registry. Please try again.");
+    } finally {
+      setNpiBusy(false);
+    }
+  };
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (busy) return;
+    if (busy || !formOpen) return;
     setBusy(true);
     setFailed(false);
-    const ok = await submitLead("contact-form", { ...f, interests: picked });
+    const ok = await submitLead("contact-form", {
+      ...f,
+      interests: picked,
+      role,
+      roleLabel: roleDef?.label,
+      npi: needsNpi ? npiRec?.number : undefined,
+    });
     setBusy(false);
     if (ok) setSent(true);
     else setFailed(true);
@@ -51,6 +127,10 @@ export function ContactForm() {
     setSent(false);
     setPicked([]);
     setF(EMPTY);
+    setRole(null);
+    setNpi("");
+    setNpiRec(null);
+    setNpiErr("");
   };
 
   if (sent) {
@@ -76,6 +156,83 @@ export function ContactForm() {
         <Heading as="h3">Send us a message</Heading>
         <p className="mt-1 mb-0 text-[15px] text-muted">Request a demo or tell us about your project.</p>
       </div>
+      <fieldset className="m-0 border-0 border-b border-form p-4 sm:px-6">
+        <legend className="caption float-left mb-3 w-full p-0 text-[12.5px]">I am a</legend>
+        <div className="clear-both grid gap-2 sm:grid-cols-2">
+          {ROLES.map((r) => {
+            const on = role === r.id;
+            return (
+              <button
+                key={r.id}
+                type="button"
+                role="radio"
+                aria-checked={on}
+                onClick={() => chooseRole(r.id)}
+                className={`flex items-start gap-2.5 border px-3 py-2.5 text-left ${on ? "border-form bg-form-tint" : "border-form/40 hover:border-form"}`}
+              >
+                <Check on={on} className="mt-[3px]" />
+                <span>
+                  <span className="block text-[15px] font-semibold text-ink">{r.label}</span>
+                  <span className="block text-[13px] text-muted">{r.hint}</span>
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </fieldset>
+      {needsNpi && (
+        <div className="border-b border-form p-4 sm:px-6">
+          <label className="block">
+            <Caption>{role === "provider" ? "Your individual NPI (Type 1)" : "Organization NPI (Type 2)"}</Caption>
+            <div className="mt-1 flex flex-wrap gap-2">
+              <input
+                type="text"
+                inputMode="numeric"
+                autoComplete="off"
+                maxLength={10}
+                value={npi}
+                onChange={(e) => {
+                  const v = e.target.value.replace(/\D/g, "").slice(0, 10);
+                  setNpi(v);
+                  setNpiRec(null);
+                  setNpiErr("");
+                  if (v.length === 10) verifyNpi(v);
+                }}
+                placeholder="10-digit NPI"
+                className="field min-w-0 flex-1 font-mono"
+              />
+              <button
+                type="button"
+                onClick={() => verifyNpi(npi)}
+                disabled={npiBusy || npi.length !== 10}
+                className="border-2 border-form px-4 py-2 text-[14px] font-bold text-form disabled:opacity-50"
+              >
+                {npiBusy ? "Checking…" : "Verify NPI"}
+              </button>
+            </div>
+          </label>
+          {npiRec && (
+            <p role="status" className="mt-3 mb-0 border border-form bg-form-tint px-3 py-2 text-[14.5px] text-ink">
+              <strong>✓ NPI verified:</strong> {npiRec.name}
+              {npiRec.credential ? `, ${npiRec.credential}` : ""}
+              {npiRec.specialty ? ` · ${npiRec.specialty}` : ""}
+              {npiRec.city || npiRec.state ? ` · ${[npiRec.city, npiRec.state].filter(Boolean).join(", ")}` : ""}
+            </p>
+          )}
+          {npiErr && (
+            <p role="alert" className="mt-3 mb-0 text-[14.5px] font-semibold text-form">
+              {npiErr}
+            </p>
+          )}
+          {!npiRec && !npiErr && (
+            <p className="mt-2 mb-0 text-[13px] text-muted">
+              We verify every NPI with the CMS NPPES registry before the form opens.
+            </p>
+          )}
+        </div>
+      )}
+      {formOpen && (
+      <>
       <div className="grid sm:grid-cols-2">
         {FIELDS.map(([key, label, type, ac], i) => (
           <label key={key} className={`block border-b border-form p-4 sm:px-6 ${i % 2 === 0 ? "sm:border-r" : ""}`}>
@@ -130,6 +287,8 @@ export function ContactForm() {
           .
         </p>
       )}
+      </>
+      )}
       <div className="flex flex-wrap items-center justify-between gap-3 p-4 sm:px-6">
         <p className="m-0 text-[13.5px] text-muted">
           By submitting you agree to our{" "}
@@ -138,7 +297,11 @@ export function ContactForm() {
           </Link>
           .
         </p>
-        <button type="submit" disabled={busy} className={`${btnInk} !bg-form hover:!brightness-110`}>
+        <button
+          type="submit"
+          disabled={busy || !formOpen}
+          className={`${btnInk} !bg-form hover:!brightness-110 disabled:cursor-not-allowed disabled:opacity-50`}
+        >
           Send message
         </button>
       </div>
